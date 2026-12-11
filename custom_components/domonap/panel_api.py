@@ -9,6 +9,7 @@ from secrets import token_hex
 from typing import Any, Dict, Optional
 
 from .api import IntercomAPI, SIGNALR_USER_AGENT
+from .auth_errors import server_auth_message
 from .panel_sip import RubetekPanelSipCall
 
 _LOGGER = logging.getLogger(__name__)
@@ -125,15 +126,16 @@ class RubetekPanelIntercomAPI(IntercomAPI):
             need_auth=False,
             expect="json",
         )
-        if isinstance(result, dict) and "error" in result and "status" in result:
+        if isinstance(result, dict) and (result.get("error") or server_auth_message(result)):
             return result
 
         try:
             complete_token = result["completeToken"]
             self.panel = dict(result.get("panel") or {})
             self._install_panel_tokens(complete_token)
-        except Exception as err:
-            _LOGGER.exception("Unexpected panel authorization response: %s", err)
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.warning("Unexpected Domonap panel activation response")
+            return {"error": "invalid_auth_response"}
         return result
 
     def _install_panel_tokens(self, complete_token: Dict[str, Any]) -> None:

@@ -8,6 +8,7 @@ from typing import Callable, Optional, Any, Iterable, Union
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import IntercomAPI, _generate_device_token
+from .call_stream import CallStreamProxy
 from .const import (
     EVENT_CALL_ANSWERED,
     EVENT_CALL_ENDED,
@@ -19,6 +20,7 @@ from .const import (
     WS_SERVER_TIMEOUT,
     WS_URL,
 )
+from .stream_access import without_stream_access
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,11 +35,14 @@ class IntercomNotifyConsumer:
         api: IntercomAPI,
         media_proxy=None,
         media_proxy_secret: Optional[str] = None,
+        *,
+        webrtc_proxy=None,
     ) -> None:
         self._hass = hass
         self._api = api
         self._media_proxy = media_proxy
         self._media_proxy_secret = media_proxy_secret
+        self._call_stream = CallStreamProxy(webrtc_proxy, media_proxy_secret, api)
         self._callbacks: set[Callable[[], Union[None, Any]]] = set()
         self._notify_id_token: Optional[str] = None
         self._connected: bool = False
@@ -87,6 +92,7 @@ class IntercomNotifyConsumer:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        self._call_stream.clear()
         self._cancel_post_call_reconnect()
         if self._ws is not None and not self._ws.closed:
             try:
@@ -269,7 +275,7 @@ class IntercomNotifyConsumer:
         try:
             data = json.loads(payload)
         except json.JSONDecodeError:
-            _LOGGER.debug("Non-JSON frame: %s", payload[:200])
+            _LOGGER.debug("Non-JSON SignalR frame (%d characters)", len(payload))
             return
         t = data.get("type")
         if t == 1:
@@ -280,9 +286,9 @@ class IntercomNotifyConsumer:
             # (см. _keepalive). Поэтому просто игнорируем, без эха.
             _LOGGER.debug("Server ping")
         elif t == 3:
-            _LOGGER.debug("Completion frame: %s", data)
+            _LOGGER.debug("SignalR completion frame")
         else:
-            _LOGGER.debug("Unknown frame type=%s data=%s", t, payload[:200])
+            _LOGGER.debug("Unknown SignalR frame type=%s", t)
 
     async def _handle_invocation(self, data: dict, ws: aiohttp.ClientWebSocketResponse) -> None:
         self._api.runtime_status.event_received()
@@ -292,9 +298,14 @@ class IntercomNotifyConsumer:
         if target == "ReceivePush":
             push_data = args[2] if len(args) >= 3 else None
             if isinstance(push_data, dict):
+                evt = push_data.get("EventMessage")
+                push_data = (
+                    self._call_stream.prepare(push_data)
+                    if evt == "DomofonCalling"
+                    else without_stream_access(push_data)
+                )
                 if self._api.config_entry_id:
                     push_data["config_entry_id"] = self._api.config_entry_id
-                evt = push_data.get("EventMessage")
                 if evt == "DomofonCalling":
                     self._had_call_on_connection = True
                     self._cancel_post_call_reconnect()
@@ -313,6 +324,7 @@ class IntercomNotifyConsumer:
                     )
                     self._schedule_post_call_reconnect()
                 elif evt == "DomofonCallEnded":
+                    self._call_stream.clear(push_data)
                     self._cancel_post_call_reconnect()
                     call_id = push_data.get("CallId") or push_data.get("callId")
                     self._api.clear_active_call(
@@ -325,7 +337,7 @@ class IntercomNotifyConsumer:
                     if self._ws is not None and not self._ws.closed:
                         await self._ws.close()
                 else:
-                    _LOGGER.info("Push event: EventMessage=%s push=%s", evt, str(push_data)[:200])
+                    _LOGGER.info("Push event: EventMessage=%s", evt)
         elif target in ('ReceiveOnline', "ReceiveOffline"):
             user = data.get('arguments')[0]
             status = data.get('target').replace('ReceiveO', 'o')
@@ -358,7 +370,7 @@ class IntercomNotifyConsumer:
         elif target == 'ReceiveRead':
             _LOGGER.debug(f"Read confirm messages in channel {data.get('arguments')[0]}")
         else:
-            _LOGGER.debug(f"Unknown target type {data.get('target')} message:\n{data}")
+            _LOGGER.debug("Unknown SignalR invocation target: %s", target)
 
     async def _prepare_incoming_call_event(self, push_data: dict) -> None:
         call_id = str(push_data.get("CallId", ""))
@@ -408,12 +420,12 @@ class IntercomNotifyConsumer:
                 )
                 return None
             if "error" in response:
-                _LOGGER.debug("Failed to load Domonap call logs: %s", response)
+                _LOGGER.debug("Failed to load Domonap call logs: %s", response.get("error"))
                 return None
 
             call_logs = response.get("results", [])
             if not isinstance(call_logs, list):
-                _LOGGER.debug("Unexpected Domonap call logs results: %s", call_logs)
+                _LOGGER.debug("Unexpected Domonap call logs results: %s", type(call_logs).__name__)
                 return None
 
             for call_log in call_logs:

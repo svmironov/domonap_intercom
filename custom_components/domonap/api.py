@@ -8,9 +8,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from secrets import token_bytes
 from typing import Any, Callable, Dict, Optional, Union
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from uuid import UUID
 
+from yarl import URL
+
+from .auth_errors import account_auth_error, server_auth_message
 from .sip import DomonapSipCall
 from .runtime_status import RuntimeStatus
 from .const import CALL_END_MODE_ANSWER
@@ -33,8 +36,8 @@ _GENERATED_ANDROID_GUIDS: set[str] = set()
 
 # Версия приложения Domonap (BuildConfig.VERSION_CODE / VERSION_NAME из APK).
 # Подставляется в заголовок device-info, чтобы совпадать с оригинальным клиентом.
-APP_VERSION_CODE = "9852"
-APP_VERSION_NAME = "9852"
+APP_VERSION_CODE = "9853"
+APP_VERSION_NAME = "9853"
 
 # Реальные согласованные Build-профили Android-устройств (Google-флейвор,
 # DeviceCoreService.Android). Профиль выбирается детерминированно по instanceId,
@@ -134,6 +137,7 @@ class IntercomAPI:
         self.device_platform = device_platform
         self.dom_app = dom_app
         self._refresh_token_invalid: bool = False
+        self.session_auth_error: str | None = None
         self._refresh_lock = asyncio.Lock()
         self._active_call_id: Optional[str] = None
         self._active_call_lock = asyncio.Lock()
@@ -223,6 +227,7 @@ class IntercomAPI:
         self.refresh_expiration_date = refresh_expiration_date
         if refresh_token:
             self._refresh_token_invalid = False
+            self.session_auth_error = None
         self.headers.pop("Authorization", None)
         if self._session and not self._session.closed:
             self._session._default_headers.clear()
@@ -282,11 +287,14 @@ class IntercomAPI:
     def mark_session_expired(self, reason: str) -> None:
         self._mark_refresh_token_invalid(reason)
 
-    def _mark_refresh_token_invalid(self, reason: str) -> None:
+    def _mark_refresh_token_invalid(
+        self, reason: str, *, auth_error: str | None = None
+    ) -> None:
         if self._refresh_token_invalid and not self.refresh_token and not self.access_token:
             return
         _LOGGER.warning("Domonap session expired: %s", reason)
         self._refresh_token_invalid = True
+        self.session_auth_error = auth_error
         self.access_token = None
         self.refresh_token = None
         self.refresh_expiration_date = None
@@ -377,6 +385,10 @@ class IntercomAPI:
         resp = await _do()
         try:
             if resp.status == 401 and retry_on_401 and self.refresh_token:
+                if need_auth:
+                    body = await resp.text()
+                    if self._invalidate_rejected_account(resp.status, body):
+                        return self._http_failure(path, resp.status, body)
                 # Release the first response before refreshing/retrying, including
                 # when refreshing itself raises or is cancelled.
                 resp.release()
@@ -387,14 +399,25 @@ class IntercomAPI:
 
             if 200 <= resp.status < 300:
                 return await resp.json() if expect == "json" else await resp.text()
-            body_text = await resp.text()
-            err = {"error": f"HTTP {resp.status}", "status": resp.status, "body": body_text[:2000]}
-            # Auth endpoints carry credentials; never log request/response bodies.
-            self.runtime_status.failed("http", f"HTTP {resp.status}")
-            _LOGGER.error("Request failed: POST %s status=%s", path, resp.status)
-            return err
+            body = await resp.text()
+            if need_auth:
+                self._invalidate_rejected_account(resp.status, body)
+            return self._http_failure(path, resp.status, body)
         finally:
             resp.release()
+
+    def _http_failure(self, path: str, status: int, body: str) -> dict:
+        self.runtime_status.failed("http", f"HTTP {status}")
+        _LOGGER.error("Request failed: POST %s status=%s", path, status)
+        return {"error": f"HTTP {status}", "status": status, "body": body[:2000]}
+
+    def _invalidate_rejected_account(self, status: int, body: str) -> bool:
+        if status in (400, 401, 403):
+            auth_error = account_auth_error(body)
+            if auth_error:
+                self._mark_refresh_token_invalid(auth_error, auth_error=auth_error)
+                return True
+        return False
 
     async def update_device_token(self, device_token: Optional[str]) -> bool:
         if not device_token:
@@ -410,16 +433,29 @@ class IntercomAPI:
             retry_on_401=True,
         )
         if isinstance(result, dict) and "error" in result:
-            _LOGGER.warning("UpdateDeviceToken failed: %s", result)
+            _LOGGER.warning("UpdateDeviceToken failed: %s", result["error"])
             return False
         _LOGGER.debug("UpdateDeviceToken ok")
         return True
 
+    async def get_user_status_by_phone_number(
+        self, country_code: str, phone_number: str
+    ) -> str | Dict[str, Any]:
+        return await self._post(
+            "/sso-api/Identity/GetUserStatusByPhoneNumber",
+            {"phoneNumber": self._phone_number(country_code, phone_number)},
+            need_auth=False,
+            retry_on_401=False,
+        )
+
     async def authorize(self, country_code: str, phone_number: str) -> Union[bool, Dict[str, Any]]:
         payload = {"phoneNumber": self._phone_number(country_code, phone_number)}
         res = await self._post("/sso-api/Authorization/Authorize", payload, expect="text", need_auth=False)
-        if isinstance(res, dict) and "error" in res:
-            return {"error": f"Authorization failed: {res}"}
+        if isinstance(res, dict) and (res.get("error") or server_auth_message(res)):
+            return res
+        message = server_auth_message(res)
+        if message:
+            return {"errorText": message}
         return True
 
     async def confirm_authorization(
@@ -436,20 +472,26 @@ class IntercomAPI:
             "deviceToken": target_token,
         }
         res = await self._post("/sso-api/Authorization/ConfirmAuthorization", payload, expect="json", need_auth=False)
-        if isinstance(res, dict) and "error" in res and "status" in res:
+        if isinstance(res, dict) and (res.get("error") or server_auth_message(res)):
             return res
         try:
             ct = res["completeToken"]
-            self.set_tokens(ct["accessToken"], ct["refreshToken"], ct["refreshExpirationDate"])
-            if self.token_update_callback:
-                self.token_update_callback(ct["accessToken"], ct["refreshToken"], ct["refreshExpirationDate"])
-            if target_token:
-                try:
-                    await self.update_device_token(target_token)
-                except Exception as ex:
-                    _LOGGER.warning("Could not update device token: %s", ex)
-        except Exception as e:
-            _LOGGER.exception("Unexpected response on confirm_authorization: %s", e)
+            access, refresh, expiration = (
+                ct["accessToken"], ct["refreshToken"], ct["refreshExpirationDate"]
+            )
+            if not all(isinstance(value, str) and value for value in (access, refresh, expiration)):
+                raise ValueError("Missing session credentials")
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.warning("Unexpected Domonap SMS confirmation response")
+            return {"error": "invalid_auth_response"}
+        self.set_tokens(access, refresh, expiration)
+        if self.token_update_callback:
+            self.token_update_callback(access, refresh, expiration)
+        if target_token:
+            try:
+                await self.update_device_token(target_token)
+            except Exception as ex:
+                _LOGGER.warning("Could not update device token: %s", type(ex).__name__)
         return res
 
     def _phone_number(self, country_code: str, phone_number: str) -> Dict[str, int]:
@@ -488,10 +530,16 @@ class IntercomAPI:
             need_auth=False,
             retry_on_401=False,
         )
+        auth_error = account_auth_error(res)
+        if auth_error:
+            self._mark_refresh_token_invalid(auth_error, auth_error=auth_error)
+            return self._refresh_unavailable_error(auth_error)
         if isinstance(res, dict) and "error" in res and "status" in res:
             if res["status"] in (400, 401, 403):
                 self._mark_refresh_token_invalid(f"refresh token rejected with HTTP {res['status']}")
             return res
+        if server_auth_message(res):
+            return self._refresh_unavailable_error("Refresh token rejected")
         try:
             self.set_tokens(res["accessToken"], res["refreshToken"], res["refreshExpirationDate"])
             _LOGGER.info("Tokens refreshed. New refresh_expiration=%s", res["refreshExpirationDate"])
@@ -503,17 +551,17 @@ class IntercomAPI:
                 "refresh_token": res["refreshToken"],
                 "refresh_expiration_date": res["refreshExpirationDate"],
             }
-        except Exception as e:
-            _LOGGER.exception("Unexpected refresh response: %s", e)
-            return {"error": "Unexpected refresh response format", "ok": False, "body": str(res)}
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.warning("Unexpected Domonap token refresh response")
+            return self._refresh_unavailable_error("Unexpected refresh response format")
 
     async def get_user(self) -> Union[Dict[str, Any], str]:
         return await self._post("/sso-api/User/GetUser", need_auth=True, expect="json")
 
     async def get_username(self):
         user = await self.get_user()
-        if user:
-            return user.get("userProfile").get("username")
+        if isinstance(user, dict) and isinstance(profile := user.get("userProfile"), dict):
+            return profile.get("username")
 
     async def get_paged_keys(self, per_page: int = 100, current_page: int = 1, keys_type: str = "Active"):
         """Return a page of usable keys; ``Main`` contains only favorites."""
@@ -938,10 +986,13 @@ class IntercomAPI:
             _LOGGER.error("External GET failed: %s -> %s", url, err)
             return {"ok": False, "error": str(err), "body": ""}
 
-    def _authorized_external_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
+    def _authorized_external_headers(
+        self, headers: Dict[str, str], *, stream_token: str | None = None
+    ) -> Dict[str, str]:
         request_headers = dict(headers)
-        if self.access_token:
-            request_headers["Authorization"] = f"Bearer {self.access_token}"
+        token = self.access_token if stream_token is None else stream_token
+        if token:
+            request_headers["Authorization"] = f"Bearer {token}"
         return request_headers
 
     async def _ensure_external_auth(self) -> Optional[Dict[str, Any]]:
@@ -952,10 +1003,34 @@ class IntercomAPI:
             return self._refresh_unavailable_error("Session expired")
         return None
 
-    async def create_whep_session(self, whep_url: str, offer_sdp: str) -> Dict[str, Any]:
-        auth_error = await self._ensure_external_auth()
-        if auth_error:
-            return auth_error
+    async def get_whep_ice_links(
+        self, whep_url: str, *, stream_token: str
+    ) -> Dict[str, Any]:
+        """Fetch upstream ICE servers for a protected WHEP stream."""
+        session = await self._ensure_external_session()
+        try:
+            async with session.options(
+                whep_url,
+                headers=self._authorized_external_headers({}, stream_token=stream_token),
+                allow_redirects=False,
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    return {
+                        "ok": True,
+                        "status": resp.status,
+                        "links": resp.headers.getall("Link", []),
+                    }
+                return {"ok": False, "error": f"HTTP {resp.status}", "status": resp.status}
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            return {"ok": False, "error": type(err).__name__}
+
+    async def create_whep_session(
+        self, whep_url: str, offer_sdp: str, *, stream_token: str | None = None
+    ) -> Dict[str, Any]:
+        if stream_token is None:
+            auth_error = await self._ensure_external_auth()
+            if auth_error:
+                return auth_error
 
         session = await self._ensure_external_session()
         first_try_access_token = self.access_token
@@ -968,18 +1043,19 @@ class IntercomAPI:
                     {
                         "Content-Type": "application/sdp",
                         "Accept": "application/sdp",
-                    }
+                    },
+                    stream_token=stream_token,
                 ),
+                allow_redirects=stream_token is None,
             )
 
         async def _handle_response(resp: aiohttp.ClientResponse) -> Dict[str, Any]:
-            answer_sdp = await resp.text()
             if resp.status != 201:
                 return {
                     "ok": False,
                     "error": f"HTTP {resp.status}",
                     "status": resp.status,
-                    "body": answer_sdp[:2000],
+                    "body": (await resp.text())[:2000] if stream_token is None else "",
                 }
 
             location = resp.headers.get("Location")
@@ -988,19 +1064,32 @@ class IntercomAPI:
                     "ok": False,
                     "error": "WHEP response did not include a session URL",
                     "status": resp.status,
-                    "body": answer_sdp[:2000],
+                    "body": (await resp.text())[:2000] if stream_token is None else "",
                 }
+            if stream_token is not None:
+                try:
+                    session_url = URL(urljoin(whep_url, location))
+                    same_origin = session_url.origin() == URL(whep_url).origin()
+                except ValueError:
+                    same_origin = False
+                if not same_origin:
+                    return {
+                        "ok": False,
+                        "error": "WHEP session URL is outside the stream origin",
+                        "status": resp.status,
+                        "body": "",
+                    }
 
             return {
                 "ok": True,
                 "status": resp.status,
-                "answer_sdp": answer_sdp,
+                "answer_sdp": await resp.text(),
                 "location": location,
             }
 
         try:
             async with _request() as resp:
-                if resp.status == 401 and self.refresh_token:
+                if stream_token is None and resp.status == 401 and self.refresh_token:
                     _LOGGER.warning("401 Unauthorized, refreshing token and retrying WHEP offer %s", whep_url)
                     if await self._refresh_for_retry(first_try_access_token):
                         async with _request() as retry_resp:
@@ -1011,10 +1100,13 @@ class IntercomAPI:
             _LOGGER.error("WHEP offer failed: %s -> %s", whep_url, err)
             return {"ok": False, "error": str(err), "body": ""}
 
-    async def send_whep_candidates(self, session_url: str, sdp_fragment: str) -> Dict[str, Any]:
-        auth_error = await self._ensure_external_auth()
-        if auth_error:
-            return auth_error
+    async def send_whep_candidates(
+        self, session_url: str, sdp_fragment: str, *, stream_token: str | None = None
+    ) -> Dict[str, Any]:
+        if stream_token is None:
+            auth_error = await self._ensure_external_auth()
+            if auth_error:
+                return auth_error
 
         session = await self._ensure_external_session()
         first_try_access_token = self.access_token
@@ -1027,25 +1119,26 @@ class IntercomAPI:
                     {
                         "Content-Type": "application/trickle-ice-sdpfrag",
                         "If-Match": "*",
-                    }
+                    },
+                    stream_token=stream_token,
                 ),
+                allow_redirects=stream_token is None,
             )
 
         async def _handle_response(resp: aiohttp.ClientResponse) -> Dict[str, Any]:
             if resp.status in (200, 204):
                 return {"ok": True, "status": resp.status}
 
-            body = await resp.text()
             return {
                 "ok": False,
                 "error": f"HTTP {resp.status}",
                 "status": resp.status,
-                "body": body[:2000],
+                "body": (await resp.text())[:2000] if stream_token is None else "",
             }
 
         try:
             async with _request() as resp:
-                if resp.status == 401 and self.refresh_token:
+                if stream_token is None and resp.status == 401 and self.refresh_token:
                     _LOGGER.warning("401 Unauthorized, refreshing token and retrying WHEP candidate %s", session_url)
                     if await self._refresh_for_retry(first_try_access_token):
                         async with _request() as retry_resp:
@@ -1056,10 +1149,13 @@ class IntercomAPI:
             _LOGGER.error("WHEP candidate failed: %s -> %s", session_url, err)
             return {"ok": False, "error": str(err), "body": ""}
 
-    async def close_whep_session(self, session_url: str) -> Dict[str, Any]:
-        auth_error = await self._ensure_external_auth()
-        if auth_error:
-            return auth_error
+    async def close_whep_session(
+        self, session_url: str, *, stream_token: str | None = None
+    ) -> Dict[str, Any]:
+        if stream_token is None:
+            auth_error = await self._ensure_external_auth()
+            if auth_error:
+                return auth_error
 
         session = await self._ensure_external_session()
         first_try_access_token = self.access_token
@@ -1067,7 +1163,8 @@ class IntercomAPI:
         def _request():
             return session.delete(
                 session_url,
-                headers=self._authorized_external_headers({}),
+                headers=self._authorized_external_headers({}, stream_token=stream_token),
+                allow_redirects=stream_token is None,
             )
 
         async def _handle_response(resp: aiohttp.ClientResponse) -> Dict[str, Any]:
@@ -1077,12 +1174,12 @@ class IntercomAPI:
                 "ok": False,
                 "error": f"HTTP {resp.status}",
                 "status": resp.status,
-                "body": await resp.text(),
+                "body": await resp.text() if stream_token is None else "",
             }
 
         try:
             async with _request() as resp:
-                if resp.status == 401 and self.refresh_token:
+                if stream_token is None and resp.status == 401 and self.refresh_token:
                     _LOGGER.warning("401 Unauthorized, refreshing token and retrying WHEP close %s", session_url)
                     if await self._refresh_for_retry(first_try_access_token):
                         async with _request() as retry_resp:

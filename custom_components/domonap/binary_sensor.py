@@ -4,6 +4,7 @@ from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
 from .const import DOMAIN, API, EVENT_CALL_ENDED, EVENT_INCOMING_CALL, RESET_DELAY
+from .stream_access import without_stream_access
 from .util import event_belongs_to_entry, panel_entity_prefix, scoped_entity_unique_id
 
 from .util import scoped_device_id
@@ -25,7 +26,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         return
 
     if "error" in response:
-        _LOGGER.error("Failed to load Domonap keys for call sensors: %s", response)
+        _LOGGER.error("Failed to load Domonap keys for call sensors: %s", response.get("error"))
         async_add_entities(entities, True)
         return
 
@@ -38,7 +39,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         door_id = key.get("doorId")
         door_name = key.get("name")
         if not key_id or not door_id or not door_name:
-            _LOGGER.debug("Skipping invalid Domonap call sensor key payload: %s", key)
+            _LOGGER.debug("Skipping Domonap call sensor key with missing id, doorId or name")
             continue
         if not (key.get("httpVideoUrl") or key.get("webrtcVideoUrl")):
             _LOGGER.debug(
@@ -95,7 +96,7 @@ class IntercomCallBinarySensor(BinarySensorEntity):
         self._key_id = key_id
         self._door_id = door_id
         self._name = name
-        self._key_data = key_data
+        self._key_data = without_stream_access(key_data)
         self._entry_id = entry_id
         self._panel_scoped = panel_scoped
         self._unique_id = unique_id

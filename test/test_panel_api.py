@@ -99,12 +99,12 @@ class RubetekPanelApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main_again, main)
         self.assertEqual(calls, [(1, "Active"), (1, "Main")])
 
-    def test_intercom_api_device_info_contract_9852(self):
+    def test_intercom_api_device_info_contract_9853(self):
         api = api_module.IntercomAPI(instance_id="test-instance-12345")
         info = json.loads(api.headers["device-info"])
         self.assertEqual(info["InstanceId"], "test-instance-12345")
-        self.assertEqual(info["versionCode"], "9852")
-        self.assertEqual(info["versionName"], "9852")
+        self.assertEqual(info["versionCode"], "9853")
+        self.assertEqual(info["versionName"], "9853")
         self.assertIs(info["isGrapheneOs"], False)
         self.assertIn("Brand", info)
         self.assertIn("Model", info)

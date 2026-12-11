@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import test_panel_call_flow  # noqa: F401 - bootstrap the integration package
 from aiohttp import web
 from custom_components.domonap import camera, image, webrtc_proxy
+from custom_components.domonap.stream_access import StreamAccess
 
 
 class ImageLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -47,10 +48,76 @@ class VideoLifecycleTests(unittest.IsolatedAsyncioTestCase):
         entity.hass = SimpleNamespace(async_create_task=asyncio.create_task)
         return entity
 
+    async def test_native_and_proxy_use_refreshed_stream_token_for_whep_lifecycle(self):
+        api = SimpleNamespace(
+            create_whep_session=AsyncMock(return_value={
+                'ok': True, 'location': '/session', 'answer_sdp': 'answer',
+            }),
+            send_whep_candidates=AsyncMock(return_value={'ok': True}),
+            close_whep_session=AsyncMock(return_value={'ok': True}),
+        )
+        refresh = AsyncMock(return_value={
+            'webrtcVideoUrl': 'https://video.example/renewed',
+            'accessToken': 'fresh-token',
+        })
+        proxy = webrtc_proxy.DomonapWebRTCProxy(None)
+        proxy.get_proxy_url = Mock(return_value=None)
+        entity = camera.IntercomWebRTCCamera(
+            api, 'key', 'Door', None, None,
+            {
+                'webrtcVideoUrl': 'https://video.example/old',
+                'accessToken': 'expired-token',
+                'accessTokenExpiresAtUtc': '2000-01-01T00:00:00Z',
+            },
+            proxy=proxy, proxy_secret='secret', load_stream_details=refresh,
+        )
+        entity.hass = SimpleNamespace(async_create_task=asyncio.create_task)
+        self.assertNotIn('accessToken', entity.extra_state_attributes)
+        self.assertNotIn('accessTokenExpiresAtUtc', entity.extra_state_attributes)
+        with patch.object(camera, 'WebRTCAnswer', lambda value: value), \
+             patch.object(camera, 'WebRTCError', Mock()), \
+             patch.object(camera, '_generate_sdp_fragment', return_value='candidate'):
+            await entity.async_handle_async_webrtc_offer('native offer', 'native', Mock())
+            await entity.async_on_webrtc_candidate('native', SimpleNamespace(candidate='ice'))
+        entity.close_webrtc_session('native')
+        await asyncio.gather(*entity._close_tasks)
+
+        _, headers, _ = await proxy.create_session('secret', 'key', 'proxy offer')
+        proxy_session_id = headers['Location'].rsplit('/', 1)[-1]
+        await proxy.patch_session(proxy_session_id, 'candidate')
+        await proxy.delete_session(proxy_session_id)
+
+        refresh.assert_awaited_once()
+        for call, offer in zip(api.create_whep_session.await_args_list, ('native offer', 'proxy offer'), strict=True):
+            self.assertEqual(call.args, ('https://video.example/renewed/whep', offer))
+            self.assertEqual(call.kwargs, {'stream_token': 'fresh-token'})
+        for call in api.send_whep_candidates.await_args_list:
+            self.assertEqual(call.args, ('https://video.example/session', 'candidate'))
+            self.assertEqual(call.kwargs, {'stream_token': 'fresh-token'})
+        self.assertEqual(api.send_whep_candidates.await_count, 2)
+        for call in api.close_whep_session.await_args_list:
+            self.assertEqual(call.args, ('https://video.example/session',))
+            self.assertEqual(call.kwargs, {'stream_token': 'fresh-token'})
+        self.assertEqual(api.close_whep_session.await_count, 2)
+
+    def test_stream_access_expiration_and_legacy_payloads(self):
+        self.assertIsNone(StreamAccess.from_payload({}))
+        for expires_at, expected in (
+            (None, 'stream'),
+            ('2000-01-01T00:00:00Z', None),
+            ('2099-01-01T04:30:00+04:30', 'stream'),
+            ('invalid', None),
+        ):
+            with self.subTest(expires_at=expires_at):
+                access = StreamAccess.from_payload({
+                    'accessToken': 'stream', 'accessTokenExpiresAtUtc': expires_at,
+                })
+                self.assertEqual(access.usable_token(), expected)
+
     async def test_unload_closes_existing_and_in_flight_camera_sessions(self):
         entered = asyncio.Event()
         release = asyncio.Event()
-        async def create(*_):
+        async def create(*_, **_kwargs):
             entered.set()
             await release.wait()
             return {'ok': True, 'location': '/new-session', 'answer_sdp': 'answer'}
@@ -136,6 +203,7 @@ class VideoLifecycleTests(unittest.IsolatedAsyncioTestCase):
             get_video_archive=AsyncMock(return_value={
                 "webRtcUrl": "https://video.example/active/stream",
                 "hlsUrl": "https://video.example/active/hls.m3u8",
+                "accessToken": "archive-token",
             }),
             get_video_area=AsyncMock(return_value=[]),
         )
@@ -158,6 +226,10 @@ class VideoLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(added_entities[0]._name, "Active Door")
         self.assertEqual(added_entities[0]._source_id, "src-456")
         self.assertEqual(added_entities[0]._stream_url, "https://video.example/active/hls.m3u8")
+        self.assertEqual(await added_entities[0]._resolve_whep_stream(), (
+            "https://video.example/active/stream/whep", "archive-token",
+        ))
+        self.assertNotIn("accessToken", added_entities[0].extra_state_attributes)
 
     async def test_build_video_camera_entities_loads_folders_and_categories_and_camera_ids(self):
         api = SimpleNamespace(

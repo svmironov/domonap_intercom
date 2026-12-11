@@ -5,6 +5,15 @@
       "reauth_successful": "Re-authentication was successful"
     },
     "error": {
+      "account_blocked": "Your account has been blocked, please contact support.",
+      "account_deactivated": "Account was deactivated. You can restore it in the Domonap app.",
+      "phone_not_registered": "Phone number is not registered",
+      "phone_number_required": "Phone number is required",
+      "authorization_server_message": "{auth_error}",
+      "cannot_connect": "There is no connection to the server, repeat later",
+      "too_many_attempts": "No more resend attempts allowed. Please try later",
+      "auth_server_unavailable": "A server error occurred, please try again later",
+      "invalid_auth_response": "There is no connection to the server, please report it to the developers.",
       "confirmation_failed": "Confirmation failed",
       "authorization_failed": "Invalid authentication",
       "invalid_panel_code": "Panel activation code must contain 8 digits",

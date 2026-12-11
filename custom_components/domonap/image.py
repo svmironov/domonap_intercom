@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, API, EVENT_INCOMING_CALL
+from .stream_access import without_stream_access
 from .util import event_belongs_to_entry, panel_entity_prefix, scoped_entity_unique_id
 
 from .util import scoped_device_id
@@ -79,7 +80,7 @@ class IntercomCallImageEntity(ImageEntity):
         self._door_id = door_id
         self._device_name = device_name
         self._photo_url = photo_url
-        self._key_data = key_data
+        self._key_data = without_stream_access(key_data) if key_data is not None else None
         self._entry_id = entry_id
         self._panel_scoped = panel_scoped
         self._unique_id = unique_id

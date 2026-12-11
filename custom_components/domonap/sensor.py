@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 
 from .const import DOMAIN, API, EVENT_INCOMING_CALL
+from .stream_access import without_stream_access
 from .util import (
     event_belongs_to_entry,
     extract_phone_digits,
@@ -63,7 +64,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             )
 
         except Exception:
-            _LOGGER.exception("Failed to create PIN sensor from key payload: %s", key)
+            _LOGGER.exception("Failed to create PIN sensor from key payload")
 
     # One per config entry: stores the last DoorId that rang.
     phone_digits = extract_phone_digits(config_entry)
@@ -114,7 +115,7 @@ class DomonapDoorCodeSensor(SensorEntity):
         self._door_id = door_id
         self._device_name = device_name
         self._pin = pin
-        self._key_data = key_data
+        self._key_data = without_stream_access(key_data)
         self._unique_id = unique_id
 
     @property
@@ -216,7 +217,7 @@ class DomonapLastCallDoorIdSensor(SensorEntity):
             return
 
         self._state = str(door_id)
-        attrs = dict(event.data)
+        attrs = without_stream_access(event.data)
         attrs["ts"] = datetime.now(timezone.utc).isoformat() + "Z"
 
         self._attrs = attrs

@@ -149,7 +149,7 @@ origin: LOCAL
 - `OriginalPhotoUrl` — оригинальный `photoUrl` из истории звонков Domonap для диагностики.
 - `PushPhotoUrl` — исходный `photoUrl` из push-события, если Domonap его прислал.
 - `VideoPreview` — авторизованное превью вызова.
-- `WebrtcVideoUrl` / `webrtcVideoUrl` — live WHEP-поток вызова из push-события (приложение использует его как превью входящего звонка).
+- `WebrtcVideoUrl` / `webrtcVideoUrl` — URL WHEP-потока входящего звонка. Если Domonap выдаёт токен потока, эти поля указывают на локальный прокси Home Assistant, а `OriginalWebrtcVideoUrl` содержит исходный URL.
 - `DoorAddresses` — список дверей вызова (`doorId` + `address`), если Domonap прислал несколько.
 
 ### Другие события

@@ -5,6 +5,15 @@
       "reauth_successful": "Повторная авторизация выполнена"
     },
     "error": {
+      "account_blocked": "Ваш аккаунт заблокирован, обратитесь в службу поддержки",
+      "account_deactivated": "Аккаунт был отключён. Вы можете восстановить его в приложении Domonap.",
+      "phone_not_registered": "Номер телефона не зарегистрирован",
+      "phone_number_required": "Требуется номер телефона",
+      "authorization_server_message": "{auth_error}",
+      "cannot_connect": "Отсутствует подключение к серверу, повторите позже",
+      "too_many_attempts": "Вы исчерпали лимит попыток. Попробуйте позже",
+      "auth_server_unavailable": "Произошла ошибка сервера, попробуйте позже",
+      "invalid_auth_response": "Произошла ошибка обращения к серверу, сообщите об этом разработчикам",
       "confirmation_failed": "Ошибка подтверждения",
       "authorization_failed": "Ошибка аутентификации",
       "invalid_panel_code": "Код панели должен содержать 8 цифр",

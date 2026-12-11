@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
+from .auth_errors import ACCOUNT_BLOCKED, ACCOUNT_DEACTIVATED
 from .const import (
     DOMAIN,
     API,
@@ -47,16 +48,22 @@ REAUTH_NOTIFICATION_MESSAGE = (
     "Refresh token отсутствует или недействителен. "
     "Выполните повторную авторизацию интеграции Domonap в Home Assistant."
 )
+_ACCOUNT_REAUTH_MESSAGES = {
+    ACCOUNT_BLOCKED: "Ваш аккаунт заблокирован, обратитесь в службу поддержки",
+    ACCOUNT_DEACTIVATED: "Аккаунт был отключён. Вы можете восстановить его в приложении Domonap.",
+}
 
 
 def _reauth_notification_id(entry: ConfigEntry) -> str:
     return f"{DOMAIN}_{entry.entry_id}_reauth_required"
 
 
-def _create_reauth_notification(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def _create_reauth_notification(
+    hass: HomeAssistant, entry: ConfigEntry, message: str
+) -> None:
     persistent_notification.async_create(
         hass,
-        REAUTH_NOTIFICATION_MESSAGE,
+        message,
         title=REAUTH_NOTIFICATION_TITLE,
         notification_id=_reauth_notification_id(entry),
     )
@@ -166,6 +173,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     api.call_end_mode = entry.options.get(OPT_CALL_END_MODE, CALL_END_MODE_ANSWER)
     setup_complete = False
 
+    def reauth_message() -> str:
+        return _ACCOUNT_REAUTH_MESSAGES.get(api.session_auth_error, REAUTH_NOTIFICATION_MESSAGE)
+
     def update_entry(
         access_token: Optional[str],
         refresh_token: Optional[str],
@@ -199,7 +209,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             updated.pop(PARAM_ACCESS_TOKEN, None)
             updated.pop(PARAM_REFRESH_TOKEN, None)
             updated.pop(PARAM_REFRESH_EXPIRATION, None)
-            _create_reauth_notification(hass, entry)
+            _create_reauth_notification(hass, entry, reauth_message())
             if setup_complete and hasattr(entry, "async_start_reauth"):
                 entry.async_start_reauth(hass)
         hass.config_entries.async_update_entry(entry, data=updated)
@@ -218,7 +228,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await api.close()
         hass.data[DOMAIN].pop(entry.entry_id, None)
         if api._refresh_token_invalid:
-            raise ConfigEntryAuthFailed(REAUTH_NOTIFICATION_MESSAGE) from err
+            raise ConfigEntryAuthFailed(reauth_message()) from err
         raise ConfigEntryNotReady("Could not load Domonap doors") from err
 
     call_controller = None
@@ -251,6 +261,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             api,
             hass.data[DOMAIN].get(MEDIA_PROXY),
             new_data.get(PARAM_WEBRTC_PROXY_SECRET),
+            webrtc_proxy=hass.data[DOMAIN].get(WEBRTC_PROXY),
             config_entry_id=entry.entry_id,
             call_controller=call_controller,
         )
@@ -260,6 +271,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             api,
             hass.data[DOMAIN].get(MEDIA_PROXY),
             new_data.get(PARAM_WEBRTC_PROXY_SECRET),
+            webrtc_proxy=hass.data[DOMAIN].get(WEBRTC_PROXY),
         )
 
     hass.data[DOMAIN][entry.entry_id]["options"] = dict(entry.options)

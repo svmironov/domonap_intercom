@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from homeassistant.components.camera import (
     Camera,
@@ -28,6 +29,8 @@ except ImportError:
     WebRTCSendMessage = None
 
 from .const import API, DOMAIN, PARAM_WEBRTC_PROXY_SECRET, WEBRTC_PROXY
+from .stream_access import StreamAccess, without_stream_access
+from .stream_access import whep_url_from_webrtc_url as _whep_url_from_webrtc_url
 from .util import scoped_device_id, scoped_entity_unique_id
 from .webrtc_proxy import _resolve_upstream_session_url
 
@@ -57,6 +60,7 @@ class WHEPOfferData:
 class WHEPSession:
     session_url: str
     offer_data: WHEPOfferData
+    stream_token: str | None = field(default=None, repr=False)
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
@@ -85,6 +89,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                         seen_key_ids.add(k_id)
                         merged_keys.append(key)
 
+    archive_sources: dict[str, str] = {}
+
     async def _resolve_key_stream(key: dict) -> dict:
         if not (key.get("httpVideoUrl") or key.get("webrtcVideoUrl")):
             source_id = key.get("sourceId")
@@ -94,7 +100,11 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                     if isinstance(archive, dict) and "error" not in archive:
                         updated = dict(key)
                         if archive.get("webRtcUrl"):
+                            archive_sources[key["id"]] = source_id
+                            updated = without_stream_access(updated)
                             updated["webrtcVideoUrl"] = archive["webRtcUrl"]
+                            updated["accessToken"] = archive.get("accessToken")
+                            updated["accessTokenExpiresAtUtc"] = archive.get("accessTokenExpiresAtUtc")
                         if archive.get("hlsUrl") or archive.get("httpVideoUrl"):
                             updated["httpVideoUrl"] = archive.get("hlsUrl") or archive.get("httpVideoUrl")
                         return updated
@@ -102,7 +112,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                     _LOGGER.debug(
                         "Could not resolve archive streams for key %s: %s",
                         key.get("id"),
-                        ex,
+                        type(ex).__name__,
                     )
         return key
 
@@ -126,6 +136,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         proxy,
         proxy_secret,
         key_payload,
+        archive_sources=archive_sources,
     )
     if key_entities:
         async_add_entities(key_entities, True)
@@ -150,6 +161,8 @@ def _build_key_camera_entities(
     proxy,
     proxy_secret: str | None,
     response,
+    *,
+    archive_sources: dict[str, str] | None = None,
 ) -> list[Camera]:
     if isinstance(response, Exception):
         _LOGGER.exception("Failed to load Domonap key cameras", exc_info=response)
@@ -170,15 +183,22 @@ def _build_key_camera_entities(
         key_id = key.get("id")
         name = key.get("name")
         if not key_id or not name:
-            _LOGGER.debug("Skipping invalid key camera payload: %s", key)
+            _LOGGER.debug("Skipping key camera with a missing ID or name")
             continue
 
         if not (key.get("httpVideoUrl") or key.get("webrtcVideoUrl")):
             continue
 
-        camera_class = (
-            IntercomWebRTCCamera if key.get("webrtcVideoUrl") else IntercomCamera
-        )
+        camera_class = IntercomCamera
+        stream_options = {}
+        if key.get("webrtcVideoUrl"):
+            camera_class = IntercomWebRTCCamera
+            if StreamAccess.from_payload(key):
+                source_id = archive_sources.get(key_id) if archive_sources else None
+                stream_options["load_stream_details"] = (
+                    partial(api.get_video_archive, source_id)
+                    if source_id else partial(api.get_user_key, key_id)
+                )
         entities.append(
             camera_class(
                 api,
@@ -193,6 +213,7 @@ def _build_key_camera_entities(
                     config_entry,
                     str(key_id),
                 ),
+                **stream_options,
             )
         )
 
@@ -346,7 +367,7 @@ def _make_video_camera_entity(
     camera_id = camera.get("id")
     name = camera.get("name")
     if not camera_id or not name:
-        _LOGGER.debug("Skipping invalid Domonap video camera payload: %s", camera)
+        _LOGGER.debug("Skipping Domonap video camera with a missing ID or name")
         return None
 
     if not (camera.get("httpVideoUrl") or camera.get("webrtcVideoUrl")):
@@ -358,9 +379,12 @@ def _make_video_camera_entity(
     camera_data["categoryName"] = category_name
     camera_data["source"] = "video_tab"
 
-    camera_class = (
-        IntercomWebRTCCamera if camera.get("webrtcVideoUrl") else IntercomCamera
-    )
+    camera_class = IntercomCamera
+    stream_options = {}
+    if camera.get("webrtcVideoUrl"):
+        camera_class = IntercomWebRTCCamera
+        if StreamAccess.from_payload(camera):
+            stream_options["load_stream_details"] = partial(api.get_user_video_camera, camera_id)
     return camera_class(
         api,
         entity_unique_id,
@@ -377,15 +401,15 @@ def _make_video_camera_entity(
         device_identifier=entity_unique_id,
         device_name=name,
         device_model="Video Camera",
+        **stream_options,
     )
 
 
 def _log_api_error(context: str, response: dict) -> None:
     _LOGGER.warning(
-        "%s failed: %s %s",
+        "%s failed: %s",
         context,
         response.get("error"),
-        str(response.get("body", ""))[:200],
     )
 
 
@@ -419,7 +443,7 @@ class IntercomCamera(Camera):
         self._name = name
         self._stream_url = stream_url
         self._snapshot_url = snapshot_url
-        self._key_data = key_data
+        self._key_data = without_stream_access(key_data)
         self._source_id = key_data.get("sourceId")
         self._proxy = proxy
         self._proxy_secret = proxy_secret
@@ -500,6 +524,8 @@ class IntercomWebRTCCamera(IntercomCamera):
         stream_url: str | None,
         snapshot_url: str | None,
         key_data: dict,
+        *,
+        load_stream_details: Callable[[], Awaitable[dict]] | None = None,
         **kwargs,
     ):
         super().__init__(
@@ -511,8 +537,10 @@ class IntercomWebRTCCamera(IntercomCamera):
             key_data,
             **kwargs,
         )
-        self._webrtc_url = key_data["webrtcVideoUrl"]
-        self._whep_url = _whep_url_from_webrtc_url(self._webrtc_url)
+        self._whep_url = _whep_url_from_webrtc_url(key_data["webrtcVideoUrl"])
+        self._stream_access = StreamAccess.from_payload(key_data)
+        self._load_stream_details = load_stream_details
+        self._stream_access_lock = asyncio.Lock()
         self._webrtc_sessions: dict[str, WHEPSession] = {}
         self._pending_candidates = defaultdict(list)
         self._offer_tokens = {}
@@ -525,11 +553,31 @@ class IntercomWebRTCCamera(IntercomCamera):
                 self.unique_id,
                 self._api,
                 self._whep_url,
+                resolve_stream=self._resolve_whep_stream,
             )
             self._proxy_stream_url = self._proxy.get_proxy_url(
                 self._proxy_secret,
                 self.unique_id,
             )
+
+    async def _resolve_whep_stream(self) -> tuple[str, str | None]:
+        async with self._stream_access_lock:
+            access = self._stream_access
+            stream_token = access.usable_token() if access else None
+            if access is not None and stream_token is None and self._load_stream_details:
+                try:
+                    details = await self._load_stream_details()
+                except Exception as err:
+                    _LOGGER.debug("Could not refresh Domonap video access: %s", type(err).__name__)
+                else:
+                    if isinstance(details, dict) and "error" not in details:
+                        stream_url = details.get("webrtcVideoUrl") or details.get("webRtcUrl")
+                        if isinstance(stream_url, str) and stream_url:
+                            self._whep_url = _whep_url_from_webrtc_url(stream_url)
+                            self._stream_access = StreamAccess.from_payload(details)
+                            if self._stream_access:
+                                stream_token = self._stream_access.usable_token()
+            return self._whep_url, stream_token
 
     async def async_handle_async_webrtc_offer(
         self, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
@@ -556,7 +604,10 @@ class IntercomWebRTCCamera(IntercomCamera):
             return
 
         offer_data = _parse_offer_sdp(offer_sdp)
-        response = await self._api.create_whep_session(self._whep_url, offer_sdp)
+        whep_url, stream_token = await self._resolve_whep_stream()
+        response = await self._api.create_whep_session(
+            whep_url, offer_sdp, stream_token=stream_token
+        )
         if not response["ok"]:
             send_message(
                 WebRTCError(
@@ -568,16 +619,18 @@ class IntercomWebRTCCamera(IntercomCamera):
 
         if self._removing or self._offer_tokens.get(session_id) is not token:
             await self._async_close_whep_session(
-                _resolve_upstream_session_url(self._whep_url, response["location"])
+                _resolve_upstream_session_url(whep_url, response["location"]),
+                stream_token,
             )
             return
 
         self._webrtc_sessions[session_id] = WHEPSession(
             session_url=_resolve_upstream_session_url(
-                self._whep_url,
+                whep_url,
                 response["location"],
             ),
             offer_data=offer_data,
+            stream_token=stream_token,
         )
         send_message(WebRTCAnswer(response["answer_sdp"]))
 
@@ -611,7 +664,7 @@ class IntercomWebRTCCamera(IntercomCamera):
             return
 
         task = self.hass.async_create_task(
-            self._async_close_whep_session(whep_session.session_url)
+            self._async_close_whep_session(whep_session.session_url, whep_session.stream_token)
         )
         self._close_tasks.add(task)
         task.add_done_callback(self._close_tasks.discard)
@@ -640,17 +693,19 @@ class IntercomWebRTCCamera(IntercomCamera):
         response = await self._api.send_whep_candidates(
             whep_session.session_url,
             sdp_fragment,
+            stream_token=whep_session.stream_token,
         )
         if not response["ok"]:
             _LOGGER.warning(
-                "Domonap WHEP candidate failed for %s: %s %s",
+                "Domonap WHEP candidate failed for %s: %s",
                 self._name,
                 response.get("error"),
-                response.get("body", "")[:200],
             )
 
-    async def _async_close_whep_session(self, session_url: str) -> None:
-        response = await self._api.close_whep_session(session_url)
+    async def _async_close_whep_session(
+        self, session_url: str, stream_token: str | None
+    ) -> None:
+        response = await self._api.close_whep_session(session_url, stream_token=stream_token)
         if not response["ok"]:
             _LOGGER.debug(
                 "Domonap WHEP session close failed for %s: %s",
@@ -675,14 +730,6 @@ def _parse_offer_sdp(offer_sdp: str) -> WHEPOfferData:
             ice_pwd = line[len("a=ice-pwd:"):]
 
     return WHEPOfferData(ice_ufrag=ice_ufrag, ice_pwd=ice_pwd, medias=medias)
-
-
-def _whep_url_from_webrtc_url(webrtc_url: str) -> str:
-    parsed = urlsplit(webrtc_url)
-    path = parsed.path.rstrip("/")
-    if not path.endswith("/whep"):
-        path = f"{path}/whep"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
 
 def _generate_sdp_fragment(offer_data: WHEPOfferData, candidates) -> str | None:

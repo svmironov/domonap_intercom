@@ -9,6 +9,7 @@ import aiohttp
 from homeassistant.core import HomeAssistant
 
 from .api import IntercomAPI
+from .call_stream import CallStreamProxy
 from .const import (
     EVENT_CALL_ANSWERED,
     EVENT_CALL_ENDED,
@@ -23,6 +24,7 @@ from .const import (
     WS_MESSAGE_END,
     WS_PING_MESSAGE,
 )
+from .stream_access import without_stream_access
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,11 +44,14 @@ class RubetekPanelNotifyConsumer:
         api: IntercomAPI,
         media_proxy=None,
         media_proxy_secret: Optional[str] = None,
+        *,
+        webrtc_proxy=None,
     ) -> None:
         self._hass = hass
         self._api = api
         self._media_proxy = media_proxy
         self._media_proxy_secret = media_proxy_secret
+        self._call_stream = CallStreamProxy(webrtc_proxy, media_proxy_secret, api)
         self._callbacks: set[Callable[[], Union[None, Any]]] = set()
         self._connected = False
         self._stop_event = asyncio.Event()
@@ -122,6 +127,7 @@ class RubetekPanelNotifyConsumer:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        self._call_stream.clear()
         if self._ws is not None and not self._ws.closed:
             try:
                 await self._ws.close(code=1000, message=b"HubConnection stopped.")
@@ -260,7 +266,7 @@ class RubetekPanelNotifyConsumer:
         try:
             data = json.loads(payload)
         except json.JSONDecodeError:
-            _LOGGER.debug("Non-JSON panel SignalR frame: %s", payload[:300])
+            _LOGGER.debug("Non-JSON panel SignalR frame (%d characters)", len(payload))
             return
 
         message_type = data.get("type")
@@ -273,11 +279,7 @@ class RubetekPanelNotifyConsumer:
                 f"Panel SignalR closed: {data.get('error') or data}"
             )
         else:
-            _LOGGER.debug(
-                "Panel SignalR frame type=%s data=%s",
-                message_type,
-                payload[:300],
-            )
+            _LOGGER.debug("Panel SignalR frame type=%s", message_type)
 
     async def _handle_invocation(self, data: dict[str, Any]) -> None:
         self._api.runtime_status.event_received()
@@ -293,10 +295,14 @@ class RubetekPanelNotifyConsumer:
             if not isinstance(push_data, dict):
                 return
 
-            push_data = dict(push_data)
+            event_message = push_data.get("EventMessage")
+            push_data = (
+                self._call_stream.prepare(push_data)
+                if event_message == "DomofonCalling"
+                else without_stream_access(push_data)
+            )
             push_data.setdefault("Title", title or "")
             push_data.setdefault("Body", body or "")
-            event_message = push_data.get("EventMessage")
 
             if event_message == "DomofonCalling":
                 await self._prepare_incoming_call_event(push_data)
@@ -312,16 +318,13 @@ class RubetekPanelNotifyConsumer:
                     "Panel call answered: CallId=%s", push_data.get("CallId")
                 )
             elif event_message == "DomofonCallEnded":
+                self._call_stream.clear(push_data)
                 # prodAospRelease treats call end as a domain event; it does not
                 # rebuild the SignalR connection just because a call finished.
                 self._hass.bus.fire(EVENT_CALL_ENDED, push_data)
                 _LOGGER.info("Panel call ended: CallId=%s", push_data.get("CallId"))
             else:
-                _LOGGER.debug(
-                    "Panel ReceivePush EventMessage=%s payload=%s",
-                    event_message,
-                    str(push_data)[:500],
-                )
+                _LOGGER.debug("Panel ReceivePush EventMessage=%s", event_message)
             return
 
         if target in ("ReceiveOnline", "ReceiveOffline"):

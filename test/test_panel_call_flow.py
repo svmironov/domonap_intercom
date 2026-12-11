@@ -6,6 +6,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from homeassistant.exceptions import HomeAssistantError
 
@@ -89,6 +90,103 @@ class FakeController:
 
     async def on_panel_call_ended(self, call_id):
         self.ended_calls.append(call_id)
+
+
+class CallEventPrivacyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mobile_and_panel_only_publish_public_stream_fields(self):
+        from custom_components.domonap import notify_consumer, panel_notify_consumer
+
+        phone_hass = FakeHass()
+        panel_hass = FakeHass()
+        api = api_module.IntercomAPI()
+        api.get_call_logs = AsyncMock(return_value={"results": [{"callId": "call-9853"}]})
+        with patch.object(notify_consumer, "async_get_clientsession"):
+            phone = notify_consumer.IntercomNotifyConsumer(phone_hass, api)
+        panel = panel_notify_consumer.RubetekPanelNotifyConsumer(panel_hass, api)
+
+        public_fields = {
+            "EventMessage": "DomofonCalling",
+            "DoorId": "door-1",
+            "CallId": "call-9853",
+            "WebrtcVideoUrl": "https://video.example/live",
+        }
+        private_fields = {
+            "AccessToken": "push-stream-token",
+            "AccessTokenExpiresAtUtc": "2026-12-07T08:30:00Z",
+            "accessToken": "stream-token",
+            "accessTokenExpiresAtUtc": "2026-12-07T08:31:00Z",
+        }
+        for consumer, hass in ((phone, phone_hass), (panel, panel_hass)):
+            with self.subTest(consumer=type(consumer).__name__):
+                frame = {
+                    "target": "ReceivePush",
+                    "arguments": ["", "", {**public_fields, **private_fields}],
+                }
+                if consumer is phone:
+                    await consumer._handle_invocation(frame, None)
+                else:
+                    await consumer._handle_invocation(frame)
+
+                [(event_type, data)] = hass.bus.events
+                self.assertEqual(event_type, "domonap_incoming_call")
+                self.assertEqual({key: data.get(key) for key in public_fields}, public_fields)
+                self.assertTrue(data.keys().isdisjoint(private_fields))
+
+
+    async def test_protected_call_proxy_forwards_the_token_and_cleans_up_on_end(self):
+        from aiohttp import web
+        from custom_components.domonap import notify_consumer, webrtc_proxy
+
+        hass = FakeHass()
+        api = api_module.IntercomAPI()
+        api.get_call_logs = AsyncMock(return_value={
+            "results": [{"callId": "call-current"}, {"callId": "call-next"}],
+        })
+        api.create_whep_session = AsyncMock(return_value={
+            "ok": True, "location": "/session", "answer_sdp": "answer",
+        })
+        api.close_whep_session = AsyncMock(return_value={"ok": True})
+        proxy = webrtc_proxy.DomonapWebRTCProxy(hass)
+        with patch.object(notify_consumer, "async_get_clientsession"):
+            consumer = notify_consumer.IntercomNotifyConsumer(
+                hass, api, media_proxy_secret="secret", webrtc_proxy=proxy,
+            )
+
+        async def receive(event, call_id, **fields):
+            await consumer._handle_invocation({
+                "target": "ReceivePush",
+                "arguments": ["", "", {"EventMessage": event, "CallId": call_id, **fields}],
+            }, None)
+
+        async def incoming(call_id):
+            url = "https://video.example/live?quality=low"
+            await receive("DomofonCalling", call_id, WebrtcVideoUrl=url, AccessToken="video-token")
+            _, published = hass.bus.events[-1]
+            self.assertEqual(published["OriginalWebrtcVideoUrl"], url)
+            self.assertNotIn("AccessToken", published)
+            proxy_path = published["WebrtcVideoUrl"]
+            self.assertEqual(published["webrtcVideoUrl"], proxy_path)
+            self.assertTrue(proxy_path.startswith("/api/domonap/webrtc_proxy/secret/call-"))
+            return proxy_path.split("/")[-2]
+
+        try:
+            with patch.object(proxy, "get_proxy_url", return_value=None):
+                target = await incoming("call-current")
+                await receive("DomofonCallEnded", "call-previous")
+                await proxy.create_session("secret", target, "offer")
+                api.create_whep_session.assert_awaited_once_with(
+                    "https://video.example/live/whep?quality=low", "offer", stream_token="video-token",
+                )
+                replacement = await incoming("call-next")
+                self.assertNotEqual(replacement, target)
+                with self.assertRaises(web.HTTPNotFound):
+                    await proxy.create_session("secret", target, "offer")
+                await receive("DomofonCallEnded", "call-next")
+                with self.assertRaises(web.HTTPNotFound):
+                    await proxy.create_session("secret", replacement, "offer")
+        finally:
+            await consumer.stop()
+            await proxy.close_for_api(api)
 
 
 class PanelRuntimeConsumerTests(unittest.IsolatedAsyncioTestCase):

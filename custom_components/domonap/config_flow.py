@@ -1,3 +1,7 @@
+import asyncio
+from json import JSONDecodeError
+
+import aiohttp
 from homeassistant import config_entries
 from homeassistant.core import callback
 import voluptuous as vol
@@ -39,8 +43,44 @@ from .const import (
     CALL_END_MODE_REJECT,
 )
 from .api import IntercomAPI, is_android_guid
+from .auth_errors import ACCOUNT_STATUS_ERRORS, account_auth_error, server_auth_message
 from .external_sip_signaling import parse_host_port
 from .panel_api import RubetekPanelIntercomAPI
+
+
+_LOCAL_AUTH_ERRORS = {*ACCOUNT_STATUS_ERRORS.values(), "cannot_connect", "invalid_auth_response"}
+
+
+async def _auth_request(request, *args):
+    try:
+        return await request(*args)
+    except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError):
+        return {"error": "cannot_connect"}
+    except (aiohttp.ContentTypeError, JSONDecodeError, UnicodeDecodeError):
+        return {"error": "invalid_auth_response"}
+
+
+def _auth_form_feedback(response, fallback: str, *, confirm_code: str = "") -> tuple[dict, dict | None]:
+    error = account_auth_error(response)
+    if error:
+        return {"base": error}, None
+
+    message = server_auth_message(response)
+    if message:
+        if confirm_code:
+            message = message.replace(confirm_code, "••••")
+        return {"base": "authorization_server_message"}, {"auth_error": message}
+
+    if isinstance(response, dict):
+        reason = response.get("error")
+        if isinstance(reason, str) and reason in _LOCAL_AUTH_ERRORS:
+            return {"base": reason}, None
+        status = response.get("status")
+        if status == 429:
+            return {"base": "too_many_attempts"}, None
+        if isinstance(status, int) and status >= 500:
+            return {"base": "auth_server_unavailable"}, None
+    return {"base": fallback}, None
 
 
 class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
@@ -83,20 +123,21 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth_confirm(self, user_input=None):
         errors = {}
+        placeholders = None
         if user_input is not None:
             if not self._country_code or not self._phone_number:
                 self._auth_mode = AUTH_MODE_PHONE
                 return await self.async_step_phone()
             response = await self._send_authorization_code()
-            if response is not True:
-                errors["base"] = "authorization_failed"
-            else:
+            if response is True:
                 return await self.async_step_confirm()
+            errors, placeholders = _auth_form_feedback(response, "authorization_failed")
 
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=vol.Schema({}),
             errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_user(self, user_input=None):
@@ -122,15 +163,18 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_phone(self, user_input=None):
         """Original phone + SMS authorization path."""
         errors = {}
+        placeholders = None
         if user_input is not None:
             self._country_code = self._sanitize_number(user_input[CONF_COUNTRY_CODE])
             self._phone_number = self._sanitize_number(user_input[CONF_PHONE_NUMBER])
 
-            response = await self._send_authorization_code()
-            if response is not True:
-                errors["base"] = "authorization_failed"
+            if not self._phone_number:
+                errors[CONF_PHONE_NUMBER] = "phone_number_required"
             else:
-                return await self.async_step_confirm()
+                response = await self._send_authorization_code()
+                if response is True:
+                    return await self.async_step_confirm()
+                errors, placeholders = _auth_form_feedback(response, "authorization_failed")
 
         data_schema = vol.Schema({
             vol.Required(CONF_COUNTRY_CODE): str,
@@ -138,27 +182,32 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         })
 
         return self.async_show_form(
-            step_id="phone", data_schema=data_schema, errors=errors
+            step_id="phone", data_schema=data_schema, errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_confirm(self, user_input=None):
         """Original SMS confirmation path, isolated from panel auth."""
         errors = {}
+        placeholders = None
         if user_input is not None:
             self._confirm_code = user_input[CONF_CONFIRM_CODE]
 
-            response = await self._api.confirm_authorization(
-                self._country_code, self._phone_number, self._confirm_code
+            response = await _auth_request(
+                self._api.confirm_authorization,
+                self._country_code, self._phone_number, self._confirm_code,
             )
             if (
                 not self._api.access_token
                 or not self._api.refresh_token
                 or (
                     isinstance(response, dict)
-                    and ("errorText" in response or "error" in response)
+                    and (response.get("error") or server_auth_message(response))
                 )
             ):
-                errors["base"] = "confirmation_failed"
+                errors, placeholders = _auth_form_feedback(
+                    response, "confirmation_failed", confirm_code=self._confirm_code
+                )
             else:
                 data = self._entry_data_phone()
                 title = "+" + self._country_code + " " + self._phone_number
@@ -178,6 +227,7 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="confirm",
             data_schema=vol.Schema({vol.Required(CONF_CONFIRM_CODE): str}),
             errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_panel_setup(self, user_input=None):
@@ -216,6 +266,7 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_panel(self, user_input=None):
         """Rubetek panel provisioning-code flow."""
         errors = {}
+        placeholders = None
         if user_input is not None:
             confirm_code = self._sanitize_number(user_input[CONF_CONFIRM_CODE])
             if len(confirm_code) != 8:
@@ -223,16 +274,20 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 if not isinstance(self._api, RubetekPanelIntercomAPI):
                     self._api = RubetekPanelIntercomAPI()
-                response = await self._api.confirm_panel_authorization(confirm_code)
+                response = await _auth_request(
+                    self._api.confirm_panel_authorization, confirm_code
+                )
                 if (
                     not self._api.access_token
                     or not self._api.refresh_token
                     or (
                         isinstance(response, dict)
-                        and ("errorText" in response or "error" in response)
+                        and (response.get("error") or server_auth_message(response))
                     )
                 ):
-                    errors["base"] = "panel_confirmation_failed"
+                    errors, placeholders = _auth_form_feedback(
+                        response, "panel_confirmation_failed", confirm_code=confirm_code
+                    )
                 else:
                     return await self._finish_panel_flow()
 
@@ -240,6 +295,7 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="panel",
             data_schema=vol.Schema({vol.Required(CONF_CONFIRM_CODE): str}),
             errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_panel_session(self, user_input=None):
@@ -280,7 +336,20 @@ class IntercomFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         return re.sub(r'\D', '', input_string)
 
     async def _send_authorization_code(self):
-        return await self._api.authorize(self._country_code, self._phone_number)
+        phone = (self._country_code, self._phone_number)
+        status = await _auth_request(self._api.get_user_status_by_phone_number, *phone)
+        if isinstance(status, str):
+            error = ACCOUNT_STATUS_ERRORS.get(status.strip().casefold())
+            if error:
+                return {"error": error}
+        elif isinstance(status, dict) and (
+            status.get("error") == "cannot_connect"
+            or status.get("status") == 429
+            or server_auth_message(status)
+        ):
+            return status
+        # Keep SMS login working if this optional status lookup is unavailable.
+        return await _auth_request(self._api.authorize, *phone)
 
     def _entry_data_phone(self) -> dict[str, Optional[str]]:
         data = dict(self._reauth_entry.data) if self._reauth_entry is not None else {}
