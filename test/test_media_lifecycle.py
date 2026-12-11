@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import test_panel_call_flow  # noqa: F401 - bootstrap the integration package
 from aiohttp import web
@@ -38,6 +38,116 @@ class ImageLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(entity._fetch_task)
         entity._start_fetch('after-unload')
         self.assertIsNone(entity._fetch_task)
+
+
+class CameraSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    old_url = "https://video.example/snapshot/old"
+    new_url = "https://video.example/snapshot/new"
+    not_found = {"ok": False, "status": 404, "error": "HTTP 404"}
+    success = {"ok": True, "status": 200, "body": b"snapshot"}
+
+    def setUp(self):
+        self.api = SimpleNamespace(
+            get_user_key=AsyncMock(),
+            get_user_video_camera=AsyncMock(),
+            fetch_external_bytes=AsyncMock(),
+        )
+        self.entry = SimpleNamespace(entry_id="entry", data={})
+
+    def make_key_camera(self):
+        key = {
+            "id": "key-1",
+            "name": "Entrance",
+            "httpVideoUrl": "https://video.example/hls",
+            "videoPreview": self.old_url,
+        }
+        (entity,) = camera._build_key_camera_entities(
+            self.entry, self.api, None, None, {"results": [key]},
+        )
+        return entity
+
+    async def test_concurrent_key_snapshots_refresh_once_and_keep_new_url(self):
+        entity = self.make_key_camera()
+
+        async def refresh(key_id):
+            # Allow the other snapshot request to observe the same expired URL.
+            await asyncio.sleep(0)
+            return {"id": key_id, "videoPreview": self.new_url}
+
+        responses = {self.old_url: self.not_found, self.new_url: self.success}
+        self.api.get_user_key.side_effect = refresh
+        self.api.fetch_external_bytes.side_effect = responses.__getitem__
+        images = await asyncio.gather(
+            entity.async_camera_image(), entity.async_camera_image(),
+        )
+        self.assertEqual(images, [b"snapshot", b"snapshot"])
+        self.api.get_user_key.assert_awaited_once_with("key-1")
+
+        self.api.fetch_external_bytes.reset_mock()
+        self.assertEqual(await entity.async_camera_image(), b"snapshot")
+        self.api.fetch_external_bytes.assert_awaited_once_with(self.new_url)
+        self.api.get_user_key.assert_awaited_once()
+
+    async def test_video_tab_refresh_uses_camera_id_and_video_preview_url(self):
+        entity = camera._make_video_camera_entity(
+            self.entry, self.api, None, None,
+            {
+                "id": "cam-2",
+                "name": "Yard",
+                "videoPreviewUrl": self.old_url,
+                "webrtcVideoUrl": "https://video.example/stream",
+            },
+            "House", "House",
+        )
+        self.api.get_user_video_camera.return_value = {
+            "id": "cam-2", "videoPreviewUrl": self.new_url,
+        }
+        self.api.fetch_external_bytes.side_effect = [self.not_found, self.success]
+        self.assertEqual(await entity.async_camera_image(), b"snapshot")
+        self.api.get_user_video_camera.assert_awaited_once_with("cam-2")
+        self.api.get_user_key.assert_not_awaited()
+        self.assertEqual(
+            self.api.fetch_external_bytes.await_args_list,
+            [call(self.old_url), call(self.new_url)],
+        )
+
+    async def test_persistent_404_retries_once_and_limits_refreshes(self):
+        entity = self.make_key_camera()
+        self.api.fetch_external_bytes.return_value = self.not_found
+        self.api.get_user_key.return_value = {"videoPreview": self.new_url}
+
+        self.assertIsNone(await entity.async_camera_image())
+        self.assertEqual(
+            self.api.fetch_external_bytes.await_args_list,
+            [call(self.old_url), call(self.new_url)],
+        )
+        self.assertIsNone(await entity.async_camera_image())
+        self.api.get_user_key.assert_awaited_once_with("key-1")
+
+    async def test_key_lookup_recovers_after_refresh_cooldown(self):
+        entity = self.make_key_camera()
+        self.api.get_user_key.side_effect = [
+            {"error": "HTTP 503"}, {"videoPreview": self.new_url},
+        ]
+        responses = {self.old_url: self.not_found, self.new_url: self.success}
+        self.api.fetch_external_bytes.side_effect = responses.__getitem__
+        with patch.object(camera, "monotonic", return_value=1000) as clock:
+            self.assertIsNone(await entity.async_camera_image())
+            clock.return_value += 1
+            self.assertIsNone(await entity.async_camera_image())
+            self.api.get_user_key.assert_awaited_once_with("key-1")
+            clock.return_value += 60
+            self.assertEqual(await entity.async_camera_image(), b"snapshot")
+        self.assertEqual(self.api.get_user_key.await_count, 2)
+
+    async def test_server_error_does_not_refresh_preview(self):
+        entity = self.make_key_camera()
+        self.api.fetch_external_bytes.return_value = {
+            "ok": False, "status": 503, "error": "HTTP 503",
+        }
+        self.assertIsNone(await entity.async_camera_image())
+        self.api.get_user_key.assert_not_awaited()
+        self.api.fetch_external_bytes.assert_awaited_once_with(self.old_url)
 
 
 class VideoLifecycleTests(unittest.IsolatedAsyncioTestCase):

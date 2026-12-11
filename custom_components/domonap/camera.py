@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
+from time import monotonic
 from typing import Any
 
 from homeassistant.components.camera import (
@@ -35,6 +36,7 @@ from .util import scoped_device_id, scoped_entity_unique_id
 from .webrtc_proxy import _resolve_upstream_session_url
 
 _LOGGER = logging.getLogger(__name__)
+_SNAPSHOT_REFRESH_INTERVAL_SECONDS = 60
 CAMERA_CATEGORY_NAMES = {
     "Parking": "Parking",
     "House": "House",
@@ -401,6 +403,7 @@ def _make_video_camera_entity(
         device_identifier=entity_unique_id,
         device_name=name,
         device_model="Video Camera",
+        video_camera_id=camera_id,
         **stream_options,
     )
 
@@ -435,6 +438,7 @@ class IntercomCamera(Camera):
         device_identifier: str | None = None,
         device_name: str | None = None,
         device_model: str = "Intercom Device",
+        video_camera_id: str | None = None,
     ):
         super().__init__()
         self._api = api
@@ -443,6 +447,9 @@ class IntercomCamera(Camera):
         self._name = name
         self._stream_url = stream_url
         self._snapshot_url = snapshot_url
+        self._video_camera_id = video_camera_id
+        self._snapshot_refresh_lock = asyncio.Lock()
+        self._next_snapshot_refresh = 0.0
         self._key_data = without_stream_access(key_data)
         self._source_id = key_data.get("sourceId")
         self._proxy = proxy
@@ -478,20 +485,62 @@ class IntercomCamera(Camera):
         return self._entity_unique_id
 
     async def async_camera_image(self, width=None, height=None):
-        if not self._snapshot_url:
+        snapshot_url = self._snapshot_url
+        if not snapshot_url:
             return None
 
-        response = await self._api.fetch_external_bytes(self._snapshot_url)
+        response = await self._api.fetch_external_bytes(snapshot_url)
+        if response.get("status") == 404:
+            refreshed_url = await self._async_refresh_snapshot_url(snapshot_url)
+            if refreshed_url:
+                response = await self._api.fetch_external_bytes(refreshed_url)
+
         if response["ok"]:
-            _LOGGER.debug(f"Successfully fetched snapshot for {self._name}")
+            _LOGGER.debug("Successfully fetched snapshot for %s", self._name)
             return response["body"]
 
         _LOGGER.error(
-            "Failed to fetch snapshot from %s: %s",
-            self._snapshot_url,
+            "Failed to fetch snapshot for %s: %s",
+            self._name,
             response.get("error"),
         )
         return None
+
+    async def _async_refresh_snapshot_url(self, failed_url: str) -> str | None:
+        async with self._snapshot_refresh_lock:
+            # Another request may already have replaced the URL that returned 404.
+            if self._snapshot_url != failed_url:
+                return self._snapshot_url
+
+            now = monotonic()
+            if now < self._next_snapshot_refresh:
+                return None
+            self._next_snapshot_refresh = now + _SNAPSHOT_REFRESH_INTERVAL_SECONDS
+
+            try:
+                if self._video_camera_id is None:
+                    details = await self._api.get_user_key(self._key_id)
+                    field_name = "videoPreview"
+                else:
+                    details = await self._api.get_user_video_camera(self._video_camera_id)
+                    field_name = "videoPreviewUrl"
+            except Exception as err:
+                _LOGGER.debug(
+                    "Could not refresh snapshot URL for %s: %s",
+                    self._name,
+                    type(err).__name__,
+                )
+                return None
+
+            if not isinstance(details, dict) or "error" in details:
+                return None
+            preview = details.get(field_name)
+            if not isinstance(preview, str) or not preview.strip():
+                return None
+
+            self._snapshot_url = preview.strip()
+            self._key_data[field_name] = self._snapshot_url
+            return self._snapshot_url
 
     async def stream_source(self):
         return self._stream_url or None
